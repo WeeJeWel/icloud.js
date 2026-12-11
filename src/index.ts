@@ -298,10 +298,19 @@ export default class iCloudService extends EventEmitter {
                     throw new Error("Unable to process auth response!");
                 }
             } else if (authResponse.status == 409) {
-                if (this.authStore.processAuthSecrets(authResponse))
+                if (this.authStore.processAuthSecrets(authResponse)) {
+                    // Sign-in no longer automatically pushes a code to trusted devices.
+                    const mfaResponse = await fetch(
+                        AUTH_ENDPOINT + "verify/trusteddevice/securitycode",
+                        { headers: this.authStore.getMfaHeaders(), method: "PUT" }
+                    );
+                    if (!mfaResponse.ok)
+                        throw new Error("Unable to request MFA code (HTTP " + mfaResponse.status + ")");
+                    this.authStore.processAuthSecrets(mfaResponse);
                     this._setState(iCloudServiceStatus.MfaRequested);
-                else
+                } else {
                     throw new Error("Unable to process auth response!");
+                }
             } else {
                 if (authResponse.status == 401)
                     throw new Error("Recieved 401 error. Incorrect password? (" + authResponse.status + ", " + await authResponse.text() + ")");
@@ -331,12 +340,20 @@ export default class iCloudService extends EventEmitter {
             AUTH_ENDPOINT + "verify/trusteddevice/securitycode",
             { headers: this.authStore.getMfaHeaders(), method: "POST", body: JSON.stringify(authData) }
         );
-        if (authResponse.status == 204) {
+        // Apple sometimes returns 409 even when the code is accepted. Require
+        // explicit confirmation and a new session token before trusting it.
+        let accepted = authResponse.status === 200 || authResponse.status === 204;
+        if (authResponse.status === 409) {
+            const result = await authResponse.json().catch(() => null);
+            accepted = result?.securityCode?.valid === true && !!authResponse.headers.get("X-Apple-Session-Token");
+        }
+        if (accepted) {
+            this.authStore.processAuthSecrets(authResponse);
             this._setState(iCloudServiceStatus.Authenticated);
-            if (this.options.trustDevice) this._getTrustToken().then(this._getiCloudCookies.bind(this));
-            else this._getiCloudCookies();
+            if (this.options.trustDevice) await this._getTrustToken();
+            await this._getiCloudCookies();
         } else {
-            throw new Error("Invalid status code: " + authResponse.status + " " + await authResponse.text());
+            throw new Error("Unable to verify MFA code (HTTP " + authResponse.status + ")");
         }
     }
 
