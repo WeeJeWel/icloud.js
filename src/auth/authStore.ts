@@ -67,20 +67,21 @@ export class iCloudAuthenticationStore {
 
 
     /**
-     * Processes a successful iCloud sign in response.
+     * Processes an iCloud sign in or MFA response, retaining omitted secrets.
      * Sets this authenticationStore's sessionId, sessionToken, scnt, and aasp properties.
      * @param authResponse The response from the sign in request
      * @returns {boolean} True if the secrets are all present, false otherwise.
      */
     processAuthSecrets(authResponse: Response) {
         try {
-            this.sessionId = authResponse.headers.get("X-Apple-Session-Token");
-            this.sessionToken = this.sessionId;
-            this.scnt = authResponse.headers.get("scnt");
+            this.sessionId = authResponse.headers.get("X-Apple-ID-Session-Id") || this.sessionId;
+            this.sessionToken = authResponse.headers.get("X-Apple-Session-Token") || this.sessionToken;
+            this.scnt = authResponse.headers.get("scnt") || this.scnt;
 
-            const headers = Array.from(authResponse.headers.values());
-            const aaspCookie = headers.find((v) => v.includes("aasp="));
-            this.aasp = aaspCookie.split("aasp=")[1].split(";")[0];
+            for (const header of authResponse.headers.raw()["set-cookie"] || []) {
+                const cookie = Cookie.parse(header);
+                if (cookie?.key === "aasp") this.aasp = cookie.value;
+            }
             return this.validateAuthSecrets();
         } catch (e) {
             this._log(LogLevel.Warning, "Unable to process auth secrets:", e.toString());

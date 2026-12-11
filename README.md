@@ -17,6 +17,8 @@ Check the [examples](https://github.com/foxt/icloud.js/tree/master/test), or rea
 
 ### Basic example
 
+When MFA is required, `authenticate()` requests a code on your trusted Apple devices before returning with status `MfaRequested`.
+
 ```js
 // for TypeScript, use:
 import iCloud from "icloudjs";
