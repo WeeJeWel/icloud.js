@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { mkdtemp, readFile, rm, writeFile } = require("node:fs/promises");
+const { mkdtemp, readFile, readdir, rm, stat, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { afterEach, beforeEach, test } = require("node:test");
@@ -185,4 +185,124 @@ test("uses the verified session token when device trust is disabled", async () =
 test("rejects a code before authentication", async () => {
     await assert.rejects(icloud.provideMfaCode("012345"), /Cannot provide MFA code/);
     assert.equal(requests.length, 0);
+});
+
+test("persists a session without the password and restores it without credentials", async () => {
+    icloud.options.saveSession = true;
+    await icloud.authenticate();
+    await icloud.provideMfaCode("012345");
+    const sessionFile = path.join(directory, ".session-" + Buffer.from("test@example.com").toString("base64url"));
+    assert.deepEqual(JSON.parse(await readFile(sessionFile, "utf8")), {
+        version: 1, username: "test@example.com", sessionToken: "trusted-token", trustToken: "trust-token"
+    });
+    assert.equal((await stat(sessionFile)).mode & 0o777, 0o600);
+    responses = [
+        {
+            path: "/setup/ws/1/accountLogin", method: "POST", status: 200,
+            body: { dsInfo: { fullName: "Test User" }, webservices: {} },
+            headers: { "set-cookie": "X-APPLE-WEBAUTH-TOKEN=renewed-cookie; Path=/; Secure", "X-Apple-Session-Token": "renewed-token" }
+        },
+        { path: "/setup/ws/1/requestWebAccessState", method: "POST", status: 200, body: {} }
+    ];
+    requests.length = 0;
+    const restored = new iCloud({ dataDirectory: directory, saveSession: true, useKeychain: false, logger: "Silent" });
+    await restored.authenticate();
+    await restored.awaitReady;
+    assert.equal(restored.status, "Ready");
+    assert.equal(restored.options.username, "test@example.com");
+    assert.equal(restored.options.password, undefined);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(JSON.parse(requests[0].body), { dsWebAuthToken: "trusted-token", trustToken: "trust-token" });
+    assert.match(requests[1].headers.Cookie, /renewed-cookie/);
+    assert.equal(JSON.parse(await readFile(sessionFile, "utf8")).sessionToken, "renewed-token");
+});
+
+for (const status of [401, 403, 421, 200]) {
+    test(`falls back to password authentication after session rejection HTTP ${status}`, async () => {
+        icloud.options.saveSession = true;
+        icloud.authStore.sessionToken = "expired-token";
+        icloud.authStore.writeSession();
+        responses.unshift({
+            path: "/setup/ws/1/accountLogin", method: "POST", status,
+            body: status === 200 ? { hsaChallengeRequired: true } : undefined
+        });
+        await icloud.authenticate();
+        assert.equal(icloud.status, "MfaRequested");
+        await icloud.provideMfaCode("012345");
+        await icloud.awaitReady;
+        assert.equal(icloud.status, "Ready");
+        assert.equal(responses.length, 0);
+    });
+}
+
+test("expired session retains the username and requires a password without reading the keychain", async () => {
+    icloud.options.saveSession = true;
+    icloud.authStore.sessionToken = "expired-token";
+    icloud.authStore.writeSession();
+    responses = [{ path: "/setup/ws/1/accountLogin", method: "POST", status: 401 }];
+    const restored = new iCloud({ dataDirectory: directory, saveSession: true, useKeychain: false, logger: "Silent" });
+    await assert.rejects(restored.authenticate(), /Password is required/);
+    assert.equal(restored.options.username, "test@example.com");
+    assert.equal(restored.authStore.sessionToken, undefined);
+    assert.deepEqual(await readdir(directory), []);
+    assert.equal(requests.length, 1);
+});
+
+for (const status of [429, 500]) {
+    test(`preserves the session and does not sign in again on HTTP ${status}`, async () => {
+        icloud.options.saveSession = true;
+        icloud.authStore.sessionToken = "saved-token";
+        icloud.authStore.writeSession();
+        responses = [{ path: "/setup/ws/1/accountLogin", method: "POST", status }];
+        await assert.rejects(icloud.authenticate(), new RegExp(String(status)));
+        assert.equal(requests.length, 1);
+        assert.equal((await readdir(directory)).length, 1);
+    });
+}
+
+test("does not save sessions unless enabled", async () => {
+    await icloud.authenticate();
+    await icloud.provideMfaCode("012345");
+    assert.equal((await readdir(directory)).some(name => name.startsWith(".session-")), false);
+});
+
+test("does not restore another account's session", async () => {
+    icloud.options.saveSession = true;
+    icloud.authStore.sessionToken = "saved-token";
+    icloud.authStore.writeSession();
+    const restored = new iCloud({ username: "other@example.com", dataDirectory: directory, logger: "Silent" });
+    assert.equal(await restored.restoreSession(), false);
+    assert.equal(restored.options.username, "other@example.com");
+    assert.equal(requests.length, 0);
+});
+
+test("requires a username when more than one session is saved", async () => {
+    icloud.options.saveSession = true;
+    icloud.authStore.sessionToken = "saved-token";
+    icloud.authStore.writeSession();
+    icloud.options.username = "other@example.com";
+    icloud.authStore.writeSession();
+    const restored = new iCloud({ dataDirectory: directory, logger: "Silent" });
+    await assert.rejects(restored.restoreSession(), /Multiple saved iCloud sessions/);
+    assert.equal(requests.length, 0);
+});
+
+test("ignores malformed session files without logging their contents", async () => {
+    const sessionFile = path.join(directory, ".session-" + Buffer.from("test@example.com").toString("base64url"));
+    await writeFile(sessionFile, '{"sessionToken":"secret"');
+    const logs = [];
+    icloud.options.logger = (...args) => logs.push(args);
+    assert.equal(await icloud.restoreSession(), false);
+    assert.equal(JSON.stringify(logs).includes("secret"), false);
+    assert.equal(requests.length, 0);
+});
+
+test("preserves cookie expiry dates containing commas", () => {
+    const response = new Response(null);
+    response.headers.append("set-cookie", "X-APPLE-DS-WEB-SESSION-TOKEN=token; Expires=Sun, 10 Jan 2027 17:38:51 GMT; Path=/; Secure");
+    response.headers.append("set-cookie", "X-APPLE-WEBAUTH-HSA-TRUST=trust; Expires=Thu, 11 Mar 2027 17:38:50 GMT; Path=/; Secure");
+    assert.equal(icloud.authStore.processCloudSetupResponse(response), true);
+    assert.equal(icloud.authStore.icloudCookies.length, 2);
+    assert.equal(icloud.authStore.icloudCookies[0].expires.toISOString(), "2027-01-10T17:38:51.000Z");
+    assert.equal(icloud.authStore.icloudCookies[1].expires.toISOString(), "2027-03-11T17:38:50.000Z");
 });
